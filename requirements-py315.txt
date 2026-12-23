@@ -1,0 +1,15 @@
+# Local installs on Python 3.15 only. Afterwards also run:
+#   pip install --no-deps faster-whisper==1.2.1
+# onnxruntime has no Python 3.15 build yet, so faster-whisper cannot be installed normally.
+# The app only uses onnxruntime for optional silence detection.
+streamlit>=1.57
+yt-dlp[default]
+google-genai>=1.0
+requests>=2.32
+numpy
+python-dotenv>=1.0
+ctranslate2>=4.0,<5
+av>=11
+tokenizers>=0.13,<1
+huggingface-hub>=0.21
+tqdm

@@ -190,10 +190,14 @@ def main() -> None:
         st.error(str(exc))
         st.stop()
 
-    source = st.radio("Video source", ["YouTube link", "Upload MP4"], horizontal=True)
+    sources = ["Upload MP4", "YouTube link"] if HOSTED else ["YouTube link", "Upload MP4"]
+    source = st.radio("Video source", sources, horizontal=True)
     url = upload = None
     if source == "YouTube link":
         url = st.text_input("YouTube link", placeholder="https://www.youtube.com/watch?v=...")
+        if HOSTED:
+            st.caption("YouTube usually blocks downloads from this shared server. "
+                       "Uploading the MP4 is more reliable.")
     else:
         upload = st.file_uploader("MP4 file", type=["mp4"])
 

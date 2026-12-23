@@ -95,6 +95,12 @@ def _friendly_error(message: str) -> str:
             "YouTube asked for a sign-in to prove you are not a bot. Wait a while and try again, "
             "or download the video another way and upload the MP4."
         )
+    if "403" in text and "forbidden" in text:
+        return (
+            "YouTube blocked this download. It often does this to shared cloud servers. "
+            "Choose Upload MP4 and use the video file instead. If you run the app on your own "
+            'computer, updating yt-dlp may help: `python -m pip install -U "yt-dlp[default]"`'
+        )
     if "private video" in text:
         return "This video is private."
     if "confirm your age" in text or "age-restricted" in text:

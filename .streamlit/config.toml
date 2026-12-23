@@ -1,0 +1,6 @@
+[server]
+# Uploads are held in memory, and Streamlit Community Cloud has little of it.
+maxUploadSize = 300
+
+[browser]
+gatherUsageStats = false

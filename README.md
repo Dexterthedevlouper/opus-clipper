@@ -61,6 +61,13 @@ position and colours can be changed, and the preview updates as you go. Every ef
 After the clips are made, change any setting and press **Apply the style above to these clips**. This
 renders them again without using the AI or your key.
 
+## Framing
+
+- **Smart**: follows faces. When people or text do not fit, it shows more of the picture over a
+  blurred background.
+- **Full video**: always shows the whole picture over a blurred background.
+- **Fill screen**: fills the screen with the middle of the picture and cuts off the sides.
+
 ## API key
 
 Get a free Gemini key at https://aistudio.google.com/apikey and paste it into the sidebar.
@@ -101,7 +108,9 @@ For OpenRouter, get a key at https://openrouter.ai/keys. The app lists its curre
 - `clipper_ai.py`: clip selection with Gemini or OpenRouter
 - `captions.py`: caption fonts, styles and previews
 - `effects.py`: silence cuts, zooms and sound effects
+- `framing.py`: chooses what the vertical frame shows, using free face and text detection
 - `renderer.py`: puts each clip together with FFmpeg
+- `models/`: small detection models from OpenCV Zoo, with their open licences
 - `fonts/`: the caption fonts, with their open licences
 - `work/`: source videos and transcripts. `output/`: finished clips. Both can be deleted to free space.
 

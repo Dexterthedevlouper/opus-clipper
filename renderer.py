@@ -17,7 +17,7 @@ import numpy as np
 
 import captions
 import effects
-from captions import HEIGHT, WIDTH
+import framing
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -113,12 +113,13 @@ def _read_audio(ffmpeg: str, source: Path, start: float, duration: float) -> np.
     return np.frombuffer(data, np.int16).astype(np.float32) / 32768
 
 
-def _filter_graph(ranges: list[tuple[int, int]], video_effects: list[str], sounds: bool) -> str:
-    """Cut and join the kept ranges, then apply the effects."""
+def _filter_graph(ranges: list[tuple[int, int]], video_effects: list[str], sounds: bool,
+                  layout: str, shots: list[framing.Shot]) -> str:
+    """Make the picture vertical, cut and join the kept ranges, then apply the effects."""
     fps = effects.FPS
     parts = [
-        f"[0:v:0]fps={fps},scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-        f"crop={WIDTH}:{HEIGHT},setsar=1[v]",
+        f"[0:v:0]fps={fps}[raw]",
+        *framing.filters(layout, shots, "[raw]", "[v]"),
         "[0:a:0]aresample=48000,aformat=channel_layouts=stereo[a]",
     ]
     count = len(ranges)
@@ -193,6 +194,11 @@ def render_clip(
         inside = effects.mark_power_words(inside, keywords or [])
         punches = effects.plan_punches(inside, duration)
 
+        shots = []
+        if edits.framing == framing.SMART:
+            info = probe(source)
+            shots = framing.analyse(ffmpeg, source, start, end - start, info.width, info.height)
+
         video_effects = [effects.zoom_filter(punches)] if edits.zooms else []
         title = hook if edits.hook_title else ""
         if style or title:
@@ -208,7 +214,8 @@ def render_clip(
             inputs += ["-i", "sounds.wav"]
         command = [
             ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *inputs,
-            "-filter_complex", _filter_graph(ranges, video_effects, edits.sounds),
+            "-filter_complex", _filter_graph(ranges, video_effects, edits.sounds,
+                                             edits.framing, shots),
             "-map", "[vout]", "-map", "[aout]", "-t", f"{duration:.3f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
             "-c:a", "aac", "-b:a", "160k",

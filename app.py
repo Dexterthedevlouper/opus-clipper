@@ -20,6 +20,7 @@ from captions import (DEFAULT_FONT, FONTS, POSITIONS, SIZES, CaptionStyle, font_
                       style_preview)
 from downloader import DownloadError, download_youtube, parse_youtube_id, save_upload
 from effects import Edits
+from framing import FILL, FRAMINGS, FULL, SMART
 from renderer import FFmpegMissingError, RenderError, render_clip, require_ffmpeg, safe_filename
 from transcriber import MODELS, TranscriptionError, transcribe
 
@@ -184,16 +185,19 @@ def render_all(result: dict, look: Look, stage, begin: float) -> None:
                          f"Rendering clip {i + 1} of {len(clips)}")
         output = folder / f"{i + 1:02d}_{safe_filename(clip.title)}.mp4"
         font = clip.font if look.ai_font else look.style.font
-        try:
-            render_clip(Path(result["video"]), output, clip.start_time, clip.end_time,
-                        result["words"], replace(look.style, font=font) if look.captions else None,
-                        look.edits, clip.hook, clip.keywords, font, progress)
-        except FFmpegMissingError:
-            raise
-        except RenderError as exc:  # one bad clip should not lose the others
-            result["failed"].append(f"Clip {i + 1} ({clip.title}) failed: {exc}")
-            continue
-        result["clips"].append((clip, str(output)))
+        for last_try in (False, True):  # a busy computer can make one render fail
+            try:
+                render_clip(Path(result["video"]), output, clip.start_time, clip.end_time,
+                            result["words"],
+                            replace(look.style, font=font) if look.captions else None,
+                            look.edits, clip.hook, clip.keywords, font, progress)
+                result["clips"].append((clip, str(output)))
+                break
+            except FFmpegMissingError:
+                raise
+            except RenderError as exc:  # one bad clip should not lose the others
+                if last_try:
+                    result["failed"].append(f"Clip {i + 1} ({clip.title}) failed: {exc}")
 
 
 def show_result(result: dict, look: Look) -> None:
@@ -273,6 +277,16 @@ def style_picker() -> Look:
         uppercase = first.checkbox("ALL CAPS", value=True)
         animate = second.checkbox("Pop-in animation", value=True)
 
+        st.subheader("Framing")
+        layout = st.segmented_control("What the vertical video shows", FRAMINGS, default=SMART,
+                                      required=True)
+        st.caption({
+            SMART: "Follows faces. When people or text do not fit, it shows more of the picture "
+                   "over a blurred background.",
+            FULL: "Always shows the whole picture over a blurred background. Nothing is cut off.",
+            FILL: "Fills the screen with the middle of the picture. The sides are cut off.",
+        }[layout])
+
         st.subheader("Editing effects")
         first, second = st.columns(2)
         edits = Edits(
@@ -283,6 +297,7 @@ def style_picker() -> Look:
                                         help="Removes quiet gaps between words. Clips get a little shorter."),
             hook_title=second.checkbox("Hook title", value=True,
                                        help="Shows the AI's hook at the top for the first 3 seconds."),
+            framing=layout,
         )
     style = CaptionStyle(st.session_state.font, size, text_color, spoken_color, power_color,
                          position, uppercase, animate)

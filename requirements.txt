@@ -5,6 +5,7 @@ yt-dlp[default]
 google-genai>=1.0
 requests>=2.32
 numpy
+opencv-python-headless>=4.10
 python-dotenv>=1.0
 faster-whisper==1.2.1
 # JavaScript runtime that yt-dlp needs for YouTube. Windows uses Node.js or Deno (see README).

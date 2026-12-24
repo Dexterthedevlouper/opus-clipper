@@ -20,6 +20,7 @@ class Edits:
     cut_silences: bool = True
     sounds: bool = True
     hook_title: bool = True
+    framing: str = "Smart"  # one of framing.FRAMINGS
 
 
 @dataclass

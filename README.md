@@ -1,6 +1,7 @@
 # AI Video Clipper
 
-Turns a YouTube video or MP4 into 3 to 5 vertical (1080x1920) clips with burned-in captions.
+Turns a YouTube video or MP4 into 3 to 5 vertical (1080x1920) clips with styled captions, zooms,
+silence cuts, sound effects and a hook title.
 Downloading, transcription and rendering run on your computer. Only the transcript text is sent
 to the AI provider you choose (Google Gemini or OpenRouter), which picks the clips.
 
@@ -52,6 +53,14 @@ and caption fonts. On Community Cloud:
 - Uploads are limited to 300 MB, and files are deleted after about an hour.
 - YouTube often blocks downloads from cloud servers. If that happens, upload the MP4 instead.
 
+## Caption styles and effects
+
+Pick one of eight fonts from the samples on the page, or let the AI match a font to each clip. Size,
+position and colours can be changed, and the preview updates as you go. Every effect has its own switch.
+
+After the clips are made, change any setting and press **Apply the style above to these clips**. This
+renders them again without using the AI or your key.
+
 ## API key
 
 Get a free Gemini key at https://aistudio.google.com/apikey and paste it into the sidebar.
@@ -90,7 +99,10 @@ For OpenRouter, get a key at https://openrouter.ai/keys. The app lists its curre
 - `downloader.py`: YouTube download and MP4 checks
 - `transcriber.py`: local speech to text
 - `clipper_ai.py`: clip selection with Gemini or OpenRouter
-- `renderer.py`: cutting, cropping and captions with FFmpeg
+- `captions.py`: caption fonts, styles and previews
+- `effects.py`: silence cuts, zooms and sound effects
+- `renderer.py`: puts each clip together with FFmpeg
+- `fonts/`: the caption fonts, with their open licences
 - `work/`: source videos and transcripts. `output/`: finished clips. Both can be deleted to free space.
 
 The crop keeps the centre of the frame and does not follow faces. Only use videos you have the

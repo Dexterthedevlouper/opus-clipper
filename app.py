@@ -8,13 +8,18 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import streamlit as st
 from dotenv import load_dotenv
 
 import clipper_ai as ai
+from captions import (DEFAULT_FONT, FONTS, POSITIONS, SIZES, CaptionStyle, font_sample,
+                      style_preview)
 from downloader import DownloadError, download_youtube, parse_youtube_id, save_upload
+from effects import Edits
 from renderer import FFmpegMissingError, RenderError, render_clip, require_ffmpeg, safe_filename
 from transcriber import MODELS, TranscriptionError, transcribe
 
@@ -35,6 +40,15 @@ load_dotenv(ROOT / ".env")
 st.set_page_config(page_title="AI Video Clipper", page_icon="🎬", layout="wide")
 
 
+@dataclass(frozen=True)
+class Look:
+    """Everything about how clips are styled and edited."""
+    style: CaptionStyle
+    edits: Edits
+    captions: bool
+    ai_font: bool
+
+
 @st.cache_resource
 def job_lock() -> threading.Lock:
     """One lock for all visitors: the computer can only handle one video at a time."""
@@ -48,6 +62,32 @@ def delete_old_files() -> None:
         for path in folder.glob("*") if folder.exists() else []:
             if path.stat().st_mtime < cutoff:
                 shutil.rmtree(path, ignore_errors=True) if path.is_dir() else path.unlink(missing_ok=True)
+
+
+@contextmanager
+def one_at_a_time():
+    """Wait for any other visitor's video, then hold the computer for this one."""
+    lock = job_lock()
+    if not lock.acquire(blocking=False):
+        with st.spinner("Another video is being processed. Yours starts when it is done."):
+            while not lock.acquire(timeout=1):
+                st.empty()  # lets Streamlit stop this run if the visitor leaves
+    try:
+        if HOSTED:
+            delete_old_files()
+        yield
+    finally:
+        lock.release()
+
+
+def stages(bar):
+    """Make progress callbacks that each cover one part of the bar."""
+    def stage(low: float, high: float, label: str):
+        bar.progress(min(1.0, low), label)
+        return lambda part: bar.progress(
+            min(1.0, low + (high - low) * max(0.0, min(1.0, part))), f"{label} ({part:.0%})"
+        )
+    return stage
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -102,15 +142,10 @@ def sidebar() -> dict:
 
 
 def run(settings: dict, url: str | None, upload, count: int, lengths: tuple[int, int],
-        captions: bool) -> None:
+        look: Look) -> None:
     """Run the whole pipeline, storing clips in the session as they finish."""
     bar = st.progress(0.0, "Starting")
-
-    def stage(low: float, high: float, label: str):
-        bar.progress(low, label)
-        return lambda part: bar.progress(
-            low + (high - low) * max(0.0, min(1.0, part)), f"{label} ({part:.0%})"
-        )
+    stage = stages(bar)
 
     if url is not None:
         video = download_youtube(url, WORK, settings["max_minutes"],
@@ -132,34 +167,54 @@ def run(settings: dict, url: str | None, upload, count: int, lengths: tuple[int,
     if len(clips) < count:
         result["notes"].append(f"Clips found: {len(clips)} of the {count} you asked for.")
 
-    folder = OUTPUT / f"{time.strftime('%Y%m%d_%H%M%S')}_{safe_filename(video.title, 'video')[:30]}_{uuid.uuid4().hex[:6]}"
-    result["folder"] = str(folder)
-    for i, clip in enumerate(clips):
-        progress = stage(0.7 + 0.3 * i / len(clips), 0.7 + 0.3 * (i + 1) / len(clips),
-                         f"Rendering clip {i + 1} of {len(clips)}")
-        output = folder / f"{i + 1:02d}_{safe_filename(clip.title)}.mp4"
-        try:
-            render_clip(video.path, output, clip.start_time, clip.end_time,
-                        transcript.words, captions, progress)
-        except FFmpegMissingError:
-            raise
-        except RenderError as exc:  # one bad clip should not lose the others
-            result["notes"].append(f"Clip {i + 1} ({clip.title}) failed: {exc}")
-            continue
-        result["clips"].append((clip, str(output)))
+    result.update(video=str(video.path), words=transcript.words, picks=clips)
+    render_all(result, look, stage, 0.7)
     bar.empty()
 
 
-def show_result(result: dict) -> None:
-    for note in result["notes"]:
+def render_all(result: dict, look: Look, stage, begin: float) -> None:
+    """Render every chosen clip in the given look, into a new folder."""
+    name = safe_filename(result["title"], "video")[:30]
+    folder = OUTPUT / f"{time.strftime('%Y%m%d_%H%M%S')}_{name}_{uuid.uuid4().hex[:6]}"
+    result.update(folder=str(folder), clips=[], failed=[], look=look)
+    clips = result["picks"]
+    share = (1 - begin) / len(clips)
+    for i, clip in enumerate(clips):
+        progress = stage(begin + share * i, begin + share * (i + 1),
+                         f"Rendering clip {i + 1} of {len(clips)}")
+        output = folder / f"{i + 1:02d}_{safe_filename(clip.title)}.mp4"
+        font = clip.font if look.ai_font else look.style.font
+        try:
+            render_clip(Path(result["video"]), output, clip.start_time, clip.end_time,
+                        result["words"], replace(look.style, font=font) if look.captions else None,
+                        look.edits, clip.hook, clip.keywords, font, progress)
+        except FFmpegMissingError:
+            raise
+        except RenderError as exc:  # one bad clip should not lose the others
+            result["failed"].append(f"Clip {i + 1} ({clip.title}) failed: {exc}")
+            continue
+        result["clips"].append((clip, str(output)))
+
+
+def show_result(result: dict, look: Look) -> None:
+    for note in result["notes"] + result.get("failed", []):
         st.warning(note)
-    if not result["clips"]:
+    if not result.get("picks"):
         return
     st.subheader(f"Clips from {result['title']}")
     if HOSTED:
         st.caption("Download your clips now. They are deleted after about an hour.")
     else:
         st.caption(f"Saved in {result['folder']}")
+    if st.button("Apply the style above to these clips", icon=":material/brush:",
+                 disabled=look == result["look"],
+                 help="Renders the same clips again with the font, colours and effects chosen "
+                      "above. It does not use the AI or your key. Change a setting first."):
+        bar = st.progress(0.0, "Starting")
+        with one_at_a_time():
+            render_all(result, look, stages(bar), 0.0)
+        st.rerun()
+
     columns = st.columns(3)
     for i, (clip, path) in enumerate(result["clips"]):
         with columns[i % 3]:
@@ -173,16 +228,74 @@ def show_result(result: dict) -> None:
             st.text(clip.hook)
             st.markdown("**Why it could work**")
             st.text(clip.reason)
-            st.caption(f"{clock(clip.start_time)} to {clock(clip.end_time)} "
-                       f"({clip.end_time - clip.start_time:.0f} seconds)")
+            st.caption(f"{clock(clip.start_time)} to {clock(clip.end_time)} in the video. "
+                       f"Font the AI suggests: {clip.font}")
             st.download_button("Download MP4", Path(path).read_bytes(), Path(path).name,
                                "video/mp4", key=f"download_{path}", on_click="ignore")
+
+
+def choose_font(name: str) -> None:
+    st.session_state.font = name
+
+
+def style_picker() -> Look:
+    """Font gallery, caption settings, effects and a live preview."""
+    st.subheader("Caption style")
+    st.session_state.setdefault("font", DEFAULT_FONT)
+    show_captions = st.checkbox("Add captions", value=True)
+    ai_font = st.checkbox(
+        "Let the AI pick the font for each clip",
+        help="The AI matches the font to the mood of the clip. Turn this off to pick one yourself.",
+    )
+    settings, preview = st.columns([3, 1], gap="large")
+    with settings:
+        if ai_font:
+            st.caption("The AI will choose from these fonts.")
+        columns = st.columns(4)
+        for i, (name, font) in enumerate(FONTS.items()):
+            with columns[i % 4]:
+                chosen = not ai_font and st.session_state.font == name
+                st.image(font_sample(name), alt=f"Sample of the {name} font")
+                st.button(name, key=f"font_{name}", on_click=choose_font, args=(name,),
+                          type="primary" if chosen else "secondary", disabled=ai_font,
+                          icon=":material/check:" if chosen else None, width="stretch")
+                st.caption(font.best_for)
+
+        first, second = st.columns(2)
+        size = first.segmented_control("Size", list(SIZES), default="Medium", required=True)
+        position = second.segmented_control("Position", POSITIONS, default="Lower", required=True)
+        plain = CaptionStyle()
+        colors = st.columns(3)
+        text_color = colors[0].color_picker("Text", plain.text_color)
+        spoken_color = colors[1].color_picker("Word being spoken", plain.spoken_color)
+        power_color = colors[2].color_picker("Power words", plain.power_color)
+        first, second = st.columns(2)
+        uppercase = first.checkbox("ALL CAPS", value=True)
+        animate = second.checkbox("Pop-in animation", value=True)
+
+        st.subheader("Editing effects")
+        first, second = st.columns(2)
+        edits = Edits(
+            zooms=first.checkbox("Zooms", value=True, help="A slow drift, plus quick zooms on power words."),
+            sounds=second.checkbox("Sound effects", value=True,
+                                   help="Whoosh, pop, ding and bass hit, timed to the zooms."),
+            cut_silences=first.checkbox("Cut silences", value=True,
+                                        help="Removes quiet gaps between words. Clips get a little shorter."),
+            hook_title=second.checkbox("Hook title", value=True,
+                                       help="Shows the AI's hook at the top for the first 3 seconds."),
+        )
+    style = CaptionStyle(st.session_state.font, size, text_color, spoken_color, power_color,
+                         position, uppercase, animate)
+    with preview:
+        st.image(style_preview(style, show_captions, edits.hook_title),
+                 caption="Preview", alt="Preview of the captions on a vertical video")
+    return Look(style, edits, show_captions, ai_font)
 
 
 def main() -> None:
     settings = sidebar()
     st.title("AI Video Clipper")
-    st.write("Turn a long video into vertical clips with captions.")
+    st.write("Turn a long video into vertical clips with captions, zooms and sound effects.")
 
     try:
         require_ffmpeg()
@@ -204,7 +317,7 @@ def main() -> None:
     left, right = st.columns(2)
     count = left.slider("Number of clips", 3, 5, 3)
     lengths = right.slider("Clip length (seconds)", 10, 120, (20, 60), 5)
-    captions = st.checkbox("Burn in captions", value=True)
+    look = style_picker()
 
     if st.button("Create clips", type="primary"):
         st.session_state.pop("result", None)
@@ -220,22 +333,16 @@ def main() -> None:
                 raise DownloadError("Choose an MP4 file first.")
             if lengths[1] - lengths[0] < 5:
                 raise ai.LLMError("Leave at least 5 seconds between the shortest and longest clip length.")
-            lock = job_lock()
-            if not lock.acquire(blocking=False):
-                with st.spinner("Another video is being processed. Yours starts when it is done."):
-                    while not lock.acquire(timeout=1):
-                        st.empty()  # lets Streamlit stop this run if the visitor leaves
-            try:
-                if HOSTED:
-                    delete_old_files()
-                run(settings, url, upload, count, lengths, captions)
-            finally:
-                lock.release()
+            with one_at_a_time():
+                run(settings, url, upload, count, lengths, look)
         except (DownloadError, TranscriptionError, ai.LLMError, RenderError) as exc:
             st.error(str(exc))
 
     if "result" in st.session_state:
-        show_result(st.session_state.result)
+        try:
+            show_result(st.session_state.result, look)
+        except RenderError as exc:
+            st.error(str(exc))
 
 
 main()

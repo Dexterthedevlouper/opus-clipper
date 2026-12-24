@@ -1,4 +1,4 @@
-"""FFmpeg work: probing, cutting, 9:16 cropping and burned-in captions."""
+"""FFmpeg work: probing, cutting, 9:16 cropping, effects and burned-in captions."""
 
 from __future__ import annotations
 
@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-WIDTH, HEIGHT = 1080, 1920
+import numpy as np
+
+import captions
+import effects
+from captions import HEIGHT, WIDTH
+
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 INSTALL_HELP = (
@@ -84,90 +89,6 @@ def probe(path: Path) -> MediaInfo:
     )
 
 
-# --- Captions ---------------------------------------------------------------
-
-ASS_HEADER = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: {WIDTH}
-PlayResY: {HEIGHT}
-WrapStyle: 0
-ScaledBorderAndShadow: yes
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,Arial,92,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,7,2,2,80,80,480,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-HIGHLIGHT = r"{\c&H00E5FF&}"  # yellow; ASS colours are BGR
-RESET = r"{\c&HFFFFFF&}"
-
-
-def _ass_time(seconds: float) -> str:
-    cs = max(0, round(seconds * 100))
-    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
-
-
-def _ass_text(text: str) -> str:
-    # Braces and backslashes are ASS control characters.
-    text = text.replace("\\", "/").replace("{", "(").replace("}", ")")
-    return " ".join(text.split()).upper()
-
-
-def _group_words(words: list[dict], max_words: int = 4, max_chars: int = 20) -> list[list[dict]]:
-    """Split words into short caption groups, breaking at pauses and sentence ends."""
-    groups: list[list[dict]] = []
-    current: list[dict] = []
-    for word in words:
-        if current:
-            chars = sum(len(w["text"]) + 1 for w in current) + len(word["text"])
-            pause = word["start"] - current[-1]["end"] > 0.6
-            sentence_end = current[-1]["text"][-1:] in ".?!۔؟。"
-            if len(current) >= max_words or chars > max_chars or pause or sentence_end:
-                groups.append(current)
-                current = []
-        current.append(word)
-    if current:
-        groups.append(current)
-    return groups
-
-
-def build_ass(words: list[dict], start: float, end: float) -> str:
-    """Build captions for one clip, highlighting each word as it is spoken."""
-    clip_words = []
-    for word in words:
-        middle = (word["start"] + word["end"]) / 2
-        text = _ass_text(word["text"])
-        if text and start <= middle < end:
-            clip_words.append({
-                "text": text,
-                "start": max(0.0, word["start"] - start),
-                "end": min(end, word["end"]) - start,
-            })
-
-    lines = []
-    groups = _group_words(clip_words)
-    for g, group in enumerate(groups):
-        # Keep the group up briefly after its last word, but never over the next group.
-        group_end = group[-1]["end"] + 0.25
-        if g + 1 < len(groups):
-            group_end = min(group_end, groups[g + 1][0]["start"])
-        group_end = min(group_end, end - start)
-        for i, word in enumerate(group):
-            word_end = group[i + 1]["start"] if i + 1 < len(group) else group_end
-            if round(word_end * 100) <= round(word["start"] * 100):
-                continue
-            text = " ".join(
-                f"{HIGHLIGHT}{w['text']}{RESET}" if j == i else w["text"]
-                for j, w in enumerate(group)
-            )
-            lines.append(
-                f"Dialogue: 0,{_ass_time(word['start'])},{_ass_time(word_end)},Caption,,0,0,0,,{text}"
-            )
-    return ASS_HEADER + "\n".join(lines) + "\n"
-
-
 # --- Rendering --------------------------------------------------------------
 
 def safe_filename(title: str, fallback: str = "clip") -> str:
@@ -177,56 +98,126 @@ def safe_filename(title: str, fallback: str = "clip") -> str:
     return text or fallback
 
 
+def _read_audio(ffmpeg: str, source: Path, start: float, duration: float) -> np.ndarray:
+    """The clip's audio as mono samples, or nothing if it cannot be read."""
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-v", "error", "-nostdin", "-ss", f"{start:.3f}", "-t", f"{duration:.3f}",
+             "-i", str(source), "-map", "0:a:0", "-ac", "1", "-ar", str(effects.ANALYSIS_RATE),
+             "-f", "s16le", "pipe:1"],
+            capture_output=True, timeout=120, creationflags=NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return np.zeros(0, np.float32)
+    data = result.stdout[: len(result.stdout) // 2 * 2]
+    return np.frombuffer(data, np.int16).astype(np.float32) / 32768
+
+
+def _filter_graph(ranges: list[tuple[int, int]], video_effects: list[str], sounds: bool) -> str:
+    """Cut and join the kept ranges, then apply the effects."""
+    fps = effects.FPS
+    parts = [
+        f"[0:v:0]fps={fps},scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+        f"crop={WIDTH}:{HEIGHT},setsar=1[v]",
+        "[0:a:0]aresample=48000,aformat=channel_layouts=stereo[a]",
+    ]
+    count = len(ranges)
+    if count > 1:
+        parts.append(f"[v]split={count}" + "".join(f"[vi{i}]" for i in range(count)))
+        parts.append(f"[a]asplit={count}" + "".join(f"[ai{i}]" for i in range(count)))
+        for i, (first, last) in enumerate(ranges):
+            parts.append(f"[vi{i}]trim=start_frame={first}:end_frame={last},setpts=PTS-STARTPTS[vo{i}]")
+            # Tiny fades stop the joins from clicking.
+            length = (last - first) / fps
+            parts.append(
+                f"[ai{i}]atrim=start={first / fps:.5f}:end={last / fps:.5f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:d=0.01,afade=t=out:st={max(0, length - 0.01):.5f}:d=0.01[ao{i}]"
+            )
+        joined = "".join(f"[vo{i}][ao{i}]" for i in range(count))
+        parts.append(f"{joined}concat=n={count}:v=1:a=1[v1][a1]")
+    else:
+        parts += ["[v]null[v1]", "[a]anull[a1]"]
+    parts.append(f"[v1]{','.join([*video_effects, 'format=yuv420p'])}[vout]")
+    if sounds:
+        parts.append("[1:a]aformat=channel_layouts=stereo[s]")
+        parts.append("[a1][s]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=0[aout]")
+    else:
+        parts.append("[a1]anull[aout]")
+    return ";".join(parts)
+
+
 def render_clip(
     source: Path,
     output: Path,
     start: float,
     end: float,
     words: list[dict],
-    captions: bool = True,
+    style: captions.CaptionStyle | None = captions.CaptionStyle(),
+    edits: effects.Edits = effects.Edits(),
+    hook: str = "",
+    keywords: list[str] | None = None,
+    font: str = captions.DEFAULT_FONT,
     on_progress: Callable[[float], None] | None = None,
 ) -> Path:
-    """Cut start..end from source into a captioned 1080x1920 MP4."""
+    """Cut start..end from source into an edited 1080x1920 MP4.
+
+    style None leaves captions out. font is then still used for the hook title.
+    """
     ffmpeg, _ = require_ffmpeg()
-    duration = end - start
-    if duration <= 0:
+    if end - start <= 0:
         raise RenderError("The clip has no length.")
-    output = Path(output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
+    source, output = Path(source).resolve(), Path(output).resolve()
+    if not source.exists():
+        raise RenderError("The source video is no longer available. Create the clips again.")
     partial = output.with_suffix(".part.mp4")
-    ass_file = output.with_suffix(".ass")
 
-    filters = [
-        f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase",
-        f"crop={WIDTH}:{HEIGHT}",
-        "setsar=1",
+    # Word times relative to the clip.
+    inside = [
+        {**w, "start": max(0.0, w["start"] - start), "end": min(end, w["end"]) - start}
+        for w in words if start <= (w["start"] + w["end"]) / 2 < end
     ]
-    if captions:
-        ass_file.write_text(build_ass(words, start, end), encoding="utf-8")
-        # A fixed relative name (FFmpeg runs in this folder) avoids having to
-        # escape Windows drive letters, spaces and quotes inside a filter.
-        shutil.copyfile(ass_file, output.parent / "_captions.ass")
-        filters.append("ass=_captions.ass")
-    filters.append("format=yuv420p")
-
-    command = [
-        ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-ss", f"{start:.3f}", "-i", str(Path(source).resolve()), "-t", f"{duration:.3f}",
-        "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
-        "-vf", ",".join(filters),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-fpsmax", "30",
-        "-c:a", "aac", "-b:a", "160k", "-ac", "2",
-        "-movflags", "+faststart", "-progress", "pipe:1", str(partial),
-    ]
-
-    timeout = max(300, duration * 30)  # generous for slow CPUs, but never endless
     timed_out = threading.Event()
-    process = None
-    timer = None
+    process = timer = folder = None
     try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        # FFmpeg runs in this folder, so filters can use plain names instead of
+        # Windows paths, which would need escaping.
+        folder = Path(tempfile.mkdtemp(prefix="clip_"))
+
+        ranges = [(0, max(1, int((end - start) * effects.FPS)))]
+        if edits.cut_silences:
+            audio = _read_audio(ffmpeg, source, start, end - start)
+            ranges = effects.keep_ranges(audio, inside, end - start)
+            inside = effects.move_words(inside, ranges)
+        duration = sum(last - first for first, last in ranges) / effects.FPS
+        inside = effects.mark_power_words(inside, keywords or [])
+        punches = effects.plan_punches(inside, duration)
+
+        video_effects = [effects.zoom_filter(punches)] if edits.zooms else []
+        title = hook if edits.hook_title else ""
+        if style or title:
+            subtitles = captions.build_ass(inside, duration, style, title, font)
+            (folder / "captions.ass").write_text(subtitles, encoding="utf-8")
+            name = captions.FONTS[style.font if style else font].file
+            shutil.copyfile(captions.FONT_FOLDER / name, folder / name)
+            video_effects.append("ass=captions.ass:fontsdir=.")
+
+        inputs = ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", str(source)]
+        if edits.sounds:
+            effects.write_sounds(folder / "sounds.wav", punches, duration)
+            inputs += ["-i", "sounds.wav"]
+        command = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *inputs,
+            "-filter_complex", _filter_graph(ranges, video_effects, edits.sounds),
+            "-map", "[vout]", "-map", "[aout]", "-t", f"{duration:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+            "-c:a", "aac", "-b:a", "160k",
+            "-movflags", "+faststart", "-progress", "pipe:1", str(partial),
+        ]
+        timeout = max(300, duration * 30)  # generous for slow CPUs, but never endless
         with tempfile.TemporaryFile() as errors_file:
             process = subprocess.Popen(
-                command, cwd=output.parent, stdout=subprocess.PIPE, stderr=errors_file,
+                command, cwd=folder, stdout=subprocess.PIPE, stderr=errors_file,
                 text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
             )
 
@@ -270,4 +261,5 @@ def render_clip(
                 process.wait()
             process.stdout.close()
         partial.unlink(missing_ok=True)
-        (output.parent / "_captions.ass").unlink(missing_ok=True)
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)

@@ -251,9 +251,9 @@ def style_picker() -> Look:
     with settings:
         if ai_font:
             st.caption("The AI will choose from these fonts.")
-        columns = st.columns(4)
-        for i, (name, font) in enumerate(FONTS.items()):
-            with columns[i % 4]:
+        gallery = st.container(horizontal=True)  # wraps to fit narrow windows
+        for name, font in FONTS.items():
+            with gallery.container(width=150):
                 chosen = not ai_font and st.session_state.font == name
                 st.image(font_sample(name), alt=f"Sample of the {name} font")
                 st.button(name, key=f"font_{name}", on_click=choose_font, args=(name,),
@@ -261,9 +261,9 @@ def style_picker() -> Look:
                           icon=":material/check:" if chosen else None, width="stretch")
                 st.caption(font.best_for)
 
-        first, second = st.columns(2)
-        size = first.segmented_control("Size", list(SIZES), default="Medium", required=True)
-        position = second.segmented_control("Position", POSITIONS, default="Lower", required=True)
+        row = st.container(horizontal=True, gap="large")
+        size = row.segmented_control("Size", list(SIZES), default="Medium", required=True)
+        position = row.segmented_control("Position", POSITIONS, default="Lower", required=True)
         plain = CaptionStyle()
         colors = st.columns(3)
         text_color = colors[0].color_picker("Text", plain.text_color)
